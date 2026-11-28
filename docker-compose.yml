@@ -1,0 +1,23 @@
+services:
+  diff-disk:
+    build: .
+    image: diff-disk:1.0.0
+    container_name: diff-disk
+    ports:
+      - "8000:8000"
+    environment:
+      DIFF_DISK_DATA: /data
+      DIFF_DISK_TEMPLATE: /data/template.img
+      DIFF_DISK_GC_BATCH: "256"
+      DIFF_DISK_MAX_BODY_BYTES: "16384"
+      # Demo only: create a 64 MiB zero-filled sparse template on first boot.
+      # For real use set to false and bind-mount your own template image, e.g.
+      #   - ./template.img:/data/template.img:ro
+      AUTO_CREATE_TEMPLATE: "true"
+      TEMPLATE_SIZE: "64M"
+    volumes:
+      - diff-disk-data:/data
+    restart: unless-stopped
+
+volumes:
+  diff-disk-data:

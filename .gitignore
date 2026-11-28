@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pylibs/
+*.egg-info/
+.pytest_cache/
+
+# Local data and runtime artifacts
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+chunks/
+*.bin
+!app/**
