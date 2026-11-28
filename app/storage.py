@@ -164,7 +164,9 @@ class DiskStore:
         return os.path.join(self.chunks_dir, f"chunk-{gen}.bin")
 
     def _open_chunk_fd(self, gen: int):
-        fd = open(self._chunk_path(gen), "r+b")
+        # Unbuffered: fstat/truncate must observe exactly what has been written
+        # to the OS, and every append is followed by an explicit fsync anyway.
+        fd = open(self._chunk_path(gen), "r+b", buffering=0)
         self._fds[gen] = fd
         return fd
 
@@ -232,6 +234,70 @@ class DiskStore:
         )
         self._open_chunk_fd(gen)
 
+    def _referenced_end(self, gen: int) -> int:
+        """Highest byte offset referenced by live blocks in ``gen``.
+
+        Everything past this offset is unreferenced: either an append whose
+        metadata never committed or a copy superseded by a concurrent rewrite.
+        It is always safe to drop as a tail.
+        """
+        row = self._db.execute(
+            "SELECT COALESCE(MAX(offset + length), 0) AS end FROM blocks "
+            "WHERE state=? AND gen=? AND offset IS NOT NULL "
+            "AND length IS NOT NULL",
+            (STATE_DATA, gen),
+        ).fetchone()
+        return int(row["end"] or 0)
+
+    def _truncate_chunk(self, gen: int, path: str, size: int) -> None:
+        """Truncate a chunk file to ``size`` and fsync it (caller holds lock).
+
+        A no-op when the file already has that length, so the common write
+        path does not pay an fsync for nothing.
+        """
+        fd = self._fds.get(gen)
+        try:
+            actual = (
+                os.fstat(fd.fileno()).st_size
+                if fd is not None
+                else os.path.getsize(path)
+            )
+        except OSError:
+            actual = -1
+        if actual == size:
+            return
+        if fd is not None:
+            fd.truncate(size)
+            os.fsync(fd.fileno())
+        else:
+            with open(path, "r+b") as f:
+                f.truncate(size)
+                f.flush()
+                os.fsync(f.fileno())
+
+    def _reconcile_chunk(self, gen: int, path: str, actual: int) -> int:
+        """Make a chunk's recorded size match its referenced extent.
+
+        The authoritative length of a chunk is the end of its last *referenced*
+        block.  Older builds could commit a block whose append was placed past
+        the recorded size (or leave an uncommitted append behind after a write
+        error), which made the next startup truncate live data.  Preserve every
+        fully present referenced block and drop only the unreferenced tail.
+        Returns the reconciled size.
+        """
+        ref_end = self._referenced_end(gen)
+        if actual < ref_end:
+            # A reference extends past the end of the file: that block was
+            # already incomplete (reads report a short read) and cannot be
+            # resurrected.  Keep the bytes that are present so every other
+            # referenced block stays readable.
+            self._db.execute("UPDATE chunks SET size=? WHERE gen=?", (actual, gen))
+            return actual
+        if actual > ref_end:
+            self._truncate_chunk(gen, path, ref_end)
+        self._db.execute("UPDATE chunks SET size=? WHERE gen=?", (ref_end, gen))
+        return ref_end
+
     def _recover(self) -> None:
         """Crash recovery: reconcile chunk files, rows and GC runs."""
         # 1. interrupted GC runs become failed/retryable
@@ -245,6 +311,21 @@ class DiskStore:
         for row in self._db.execute("SELECT gen, path, size, state FROM chunks"):
             gen, path, size, state = row["gen"], row["path"], row["size"], row["state"]
             if state == CHUNK_DELETED:
+                # a file left behind by an interrupted deletion is unreferenced
+                refs = self._db.execute(
+                    "SELECT COUNT(*) AS c FROM blocks WHERE state=? AND gen=?",
+                    (STATE_DATA, gen),
+                ).fetchone()["c"]
+                if refs:
+                    raise DiskError(
+                        f"chunk {gen} is marked deleted but {refs} blocks "
+                        "still reference it"
+                    )
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
                 continue
             if not os.path.exists(path):
                 refs = self._db.execute(
@@ -260,11 +341,12 @@ class DiskStore:
                     "UPDATE chunks SET state=? WHERE gen=?", (CHUNK_DELETED, gen)
                 )
                 continue
-            # drop un-fsynced tail garbage (appended but never committed)
+            # Reconcile against referenced extents rather than the recorded
+            # size alone: builds predating this fix could record a size smaller
+            # than committed references, so a plain truncate(size) destroyed
+            # live blocks.  Unreferenced tail bytes (failed relocations) go.
             actual = os.path.getsize(path)
-            if actual > size:
-                with open(path, "r+b") as f:
-                    f.truncate(size)
+            self._reconcile_chunk(gen, path, actual)
             if state == CHUNK_ACTIVE:
                 self._open_chunk_fd(gen)
             elif state == CHUNK_SEALED:
@@ -315,27 +397,45 @@ class DiskStore:
             )
 
     # ------------------------------------------------------------------- I/O
-    def _append_active(self, gen: int, data: bytes) -> int:
+    def _write_all(self, fd, data: bytes) -> None:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = fd.write(view[written:])
+            if not n:
+                raise DiskError("short write while appending to chunk")
+            written += n
+        os.fsync(fd.fileno())
+
+    def _read_exact(self, fd, offset: int, length: int) -> bytes:
+        """Read exactly ``length`` bytes at ``offset`` (raw files may short-read)."""
+        fd.seek(offset)
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            buf = fd.read(remaining)
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        return b"".join(chunks)
+
+    def _append_active(self, gen: int, data: bytes, offset: Optional[int] = None) -> int:
         """Append data to a chunk, fsync, return the offset.
 
         The write hits disk *before* any metadata referencing it is committed,
-        so a committed block reference can never dangle.
+        so a committed block reference can never dangle.  ``offset`` lets the
+        caller place the append at the size recorded in metadata instead of
+        blindly seeking to EOF: if a previous batch died after appending but
+        before committing, its orphan tail is overwritten rather than leaving
+        a gap between the recorded size and the physical EOF.
         """
         fd = self._fd(gen)
-        offset = fd.seek(0, os.SEEK_END)
-        fd.write(data)
-        fd.flush()
-        os.fsync(fd.fileno())
+        if offset is None:
+            offset = os.fstat(fd.fileno()).st_size
+        fd.seek(offset)
+        self._write_all(fd, data)
         return offset
-
-    def _append_and_size(self, gen: int, data: bytes) -> tuple[int, int]:
-        """Append data and return (offset, new total chunk size)."""
-        fd = self._fd(gen)
-        offset = fd.seek(0, os.SEEK_END)
-        fd.write(data)
-        fd.flush()
-        os.fsync(fd.fileno())
-        return offset, offset + len(data)
 
     def write_block(self, index: int, data) -> None:
         self._validate_index(index)
@@ -344,7 +444,19 @@ class DiskStore:
         data = bytes(data)
         with self._lock:
             gen = self.active_gen
-            offset, new_size = self._append_and_size(gen, data)
+            row = self._db.execute(
+                "SELECT size FROM chunks WHERE gen=?", (gen,)
+            ).fetchone()
+            if row is None:
+                raise DiskError(f"active generation {gen} disappeared")
+            # Append at the size recorded in metadata, not the physical EOF, so
+            # an orphan tail (append whose metadata never committed) is
+            # overwritten instead of becoming a gap.  Keeping file length equal
+            # to the recorded size is what makes startup reconciliation safe.
+            base_size = row["size"]
+            self._truncate_chunk(gen, self._chunk_path(gen), base_size)
+            offset = self._append_active(gen, data, offset=base_size)
+            new_size = offset + len(data)
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 self._db.execute(
@@ -362,6 +474,11 @@ class DiskStore:
                 self._db.execute("COMMIT")
             except Exception:
                 self._db.execute("ROLLBACK")
+                # the appended bytes are unreferenced; remove the tail
+                try:
+                    self._truncate_chunk(gen, self._chunk_path(gen), base_size)
+                except OSError:
+                    pass
                 raise
 
     def discard_block(self, index: int) -> None:
@@ -399,8 +516,7 @@ class DiskStore:
                 return ZERO_BLOCK
             gen, offset, length = row["gen"], row["offset"], row["length"]
             fd = self._fd(gen)
-            fd.seek(offset)
-            buf = fd.read(length)
+            buf = self._read_exact(fd, offset, length)
             if len(buf) != length:
                 raise DiskError(
                     f"short read from chunk {gen} offset {offset}: "
@@ -428,6 +544,31 @@ class DiskStore:
             return STATE_NAMES[row["state"]]
 
     # --------------------------------------------------------------- stats
+    def _chunk_file_bytes(self) -> int:
+        """Sum of the on-disk lengths of every chunk file in ``chunks/``.
+
+        Reported bytes describe the bytes actually occupying disk, not the
+        sizes recorded in metadata: an append that failed after writing (or a
+        relocation copy whose reference lost a race) can leave an unreferenced
+        tail behind until the next reclamation or restart.  Scanning the
+        directory also counts any file left behind by an interrupted deletion.
+        """
+        total = 0
+        try:
+            names = os.listdir(self.chunks_dir)
+        except OSError:
+            return 0
+        for name in names:
+            if not name.endswith(".bin"):
+                continue
+            full = os.path.join(self.chunks_dir, name)
+            try:
+                if os.path.isfile(full):
+                    total += os.path.getsize(full)
+            except OSError:
+                pass
+        return total
+
     def stats(self) -> dict:
         with self._lock:
             rows = self._db.execute(
@@ -443,39 +584,37 @@ class DiskStore:
                 - counts[STATE_NAMES[STATE_DATA]]
                 - counts[STATE_NAMES[STATE_DISCARDED]]
             )
-            chunk_rows = self._db.execute(
-                "SELECT state, SUM(size) AS s FROM chunks "
-                "WHERE state != ? GROUP BY state",
-                (CHUNK_DELETED,),
-            ).fetchall()
-            chunk_bytes = {r["state"]: (r["s"] or 0) for r in chunk_rows}
             live = self._db.execute(
                 "SELECT COALESCE(SUM(length),0) AS s FROM blocks WHERE state=?",
                 (STATE_DATA,),
             ).fetchone()["s"]
-            total_chunk_bytes = sum(chunk_bytes.values())
+            total_chunk_bytes = self._chunk_file_bytes()
             return {
                 "block_count": self.block_count,
                 "block_size": BLOCK_SIZE,
                 "blocks": counts,
                 "active_gen": self.active_gen,
-                "chunks": chunk_bytes,
+                "chunks": {
+                    row["state"]: row["s"] or 0
+                    for row in self._db.execute(
+                        "SELECT state, SUM(size) AS s FROM chunks "
+                        "WHERE state != ? GROUP BY state",
+                        (CHUNK_DELETED,),
+                    )
+                },
                 "differential_bytes": total_chunk_bytes,
                 "live_bytes": live,
-                "garbage_bytes": total_chunk_bytes - live,
+                "garbage_bytes": max(0, total_chunk_bytes - live),
             }
 
     def _garbage_bytes(self) -> int:
         with self._lock:
-            total = self._db.execute(
-                "SELECT COALESCE(SUM(size),0) AS s FROM chunks "
-                "WHERE state != ?", (CHUNK_DELETED,)
-            ).fetchone()["s"]
+            total = self._chunk_file_bytes()
             live = self._db.execute(
                 "SELECT COALESCE(SUM(length),0) AS s FROM blocks WHERE state=?",
                 (STATE_DATA,),
             ).fetchone()["s"]
-            return total - live
+            return max(0, total - live)
 
     # ------------------------------------------------------------- GC runs
     def list_gc_runs(self, limit: int = 20) -> list[dict]:
@@ -672,11 +811,27 @@ class DiskStore:
                             break
                         self._db.execute("BEGIN IMMEDIATE")
                         relocated: list[tuple[int, int, int]] = []
+                        base_size = 0
                         try:
-                            new_size = self._db.execute(
+                            chunk_row = self._db.execute(
                                 "SELECT size FROM chunks WHERE gen=?",
                                 (active_gen,),
-                            ).fetchone()["size"]
+                            ).fetchone()
+                            if chunk_row is None:
+                                raise DiskError(
+                                    f"active generation {active_gen} disappeared"
+                                )
+                            # Authoritative append position: the size recorded
+                            # in metadata (not the physical EOF).  A previous
+                            # failed batch may have left an orphan tail; drop
+                            # it so the next committed reference starts at the
+                            # recorded size and file length stays in lockstep
+                            # with the metadata.
+                            base_size = chunk_row["size"]
+                            self._truncate_chunk(
+                                active_gen, self._chunk_path(active_gen), base_size
+                            )
+                            new_size = base_size
                             for r in rows:
                                 idx, off, length = (
                                     r["block_index"],
@@ -684,14 +839,15 @@ class DiskStore:
                                     r["length"],
                                 )
                                 old_fd = self._fd(gen)
-                                old_fd.seek(off)
-                                payload = old_fd.read(length)
+                                payload = self._read_exact(old_fd, off, length)
                                 if len(payload) != length:
                                     raise DiskError(
                                         f"short read while relocating block {idx} "
                                         f"from gen {gen}"
                                     )
-                                new_off = self._append_active(active_gen, payload)
+                                new_off = self._append_active(
+                                    active_gen, payload, offset=new_size
+                                )
                                 new_size += length
                                 cur = self._db.execute(
                                     "UPDATE blocks SET gen=?, offset=?, length=? "
@@ -720,6 +876,18 @@ class DiskStore:
                             self._db.execute("COMMIT")
                         except Exception:
                             self._db.execute("ROLLBACK")
+                            # Drop everything appended by this batch: none of
+                            # its block references were committed, so the bytes
+                            # are unreferenced and must not survive as a tail
+                            # (a later startup would have to reconcile them).
+                            try:
+                                self._truncate_chunk(
+                                    active_gen,
+                                    self._chunk_path(active_gen),
+                                    base_size,
+                                )
+                            except OSError:
+                                pass
                             raise
                         # Hooks fire after commit, still under the store lock,
                         # so test/observer code may perform normal I/O without

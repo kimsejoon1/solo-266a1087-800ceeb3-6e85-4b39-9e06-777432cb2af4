@@ -250,3 +250,107 @@ def test_openapi_docs_available(client):
     paths = r.json()["paths"]
     assert "/v1/blocks/{index}" in paths
     assert "/v1/gc/start" in paths
+
+
+def test_gc_write_error_retry_then_restart_serves_confirmed_data(client, paths):
+    """Full incident: a relocation write error, continued I/O, retry, restart."""
+    import os
+    import time
+
+    _, template, data_dir = paths
+    store = main.store
+    client.put("/v1/blocks/0", content=b"a" * BLOCK_SIZE)
+    client.put("/v1/blocks/0", content=b"b" * BLOCK_SIZE)  # garbage -> real GC
+    client.put("/v1/blocks/1", content=b"1" * BLOCK_SIZE)
+    client.put("/v1/blocks/2", content=b"2" * BLOCK_SIZE)
+
+    original = store._append_active
+
+    def failing(gen, data, *args, **kwargs):
+        raise OSError("simulated disk write error")
+
+    store._append_active = failing
+    run = client.post("/v1/gc/start").json()
+    final = None
+    for _ in range(200):
+        rec = client.get(f"/v1/gc/runs/{run['run_id']}").json()
+        if rec["state"] != "running":
+            final = rec
+            break
+        time.sleep(0.05)
+    assert final["state"] == "failed"
+
+    # Writes and discards still work; these are the last confirmed operations.
+    store._append_active = original
+    client.put("/v1/blocks/3", content=b"3" * BLOCK_SIZE)
+    client.post("/v1/blocks/3/discard")
+    client.put("/v1/blocks/4", content=b"4" * BLOCK_SIZE)
+    client.post("/v1/blocks/2/discard")
+
+    r = client.post(f"/v1/gc/runs/{run['run_id']}/retry")
+    assert r.status_code == 200
+    for _ in range(200):
+        rec = client.get(f"/v1/gc/runs/{run['run_id']}").json()
+        if rec["state"] != "running":
+            final = rec
+            break
+        time.sleep(0.05)
+    assert final["state"] == "done"
+
+    def actual_bytes():
+        total = 0
+        cdir = os.path.join(data_dir, "chunks")
+        for name in os.listdir(cdir):
+            if name.endswith(".bin"):
+                total += os.path.getsize(os.path.join(cdir, name))
+        return total
+
+    stats = client.get("/v1/stats").json()
+    assert stats["differential_bytes"] == actual_bytes()
+
+    expected = {0: b"b" * BLOCK_SIZE, 1: b"1" * BLOCK_SIZE, 4: b"4" * BLOCK_SIZE}
+    for idx, want in expected.items():
+        assert client.get(f"/v1/blocks/{idx}").content == want
+    assert client.get("/v1/blocks/2").content == ZERO_BLOCK
+    assert client.get("/v1/blocks/3").content == ZERO_BLOCK
+
+
+def test_restart_after_gc_serves_confirmed_contents(paths, monkeypatch):
+    """Restart the app on the same data dir; reads match the last operations."""
+    import os
+
+    _, template, data_dir = paths
+    monkeypatch.setenv("DIFF_DISK_DATA", data_dir)
+    monkeypatch.setenv("DIFF_DISK_TEMPLATE", template)
+    from app import config
+
+    monkeypatch.setattr(config, "settings", config.load_settings())
+
+    with TestClient(main.app) as c:
+        c.put("/v1/blocks/1", content=b"x" * BLOCK_SIZE)
+        c.put("/v1/blocks/1", content=b"y" * BLOCK_SIZE)
+        c.put("/v1/blocks/2", content=b"z" * BLOCK_SIZE)
+        c.post("/v1/blocks/2/discard")
+        run = c.post("/v1/gc/start").json()
+        for _ in range(200):
+            rec = c.get(f"/v1/gc/runs/{run['run_id']}").json()
+            if rec["state"] != "running":
+                break
+            import time
+
+            time.sleep(0.05)
+        assert rec["state"] == "done"
+        before = c.get("/v1/stats").json()
+
+    with TestClient(main.app) as c:
+        assert c.get("/v1/blocks/1").content == b"y" * BLOCK_SIZE
+        assert c.get("/v1/blocks/2").content == ZERO_BLOCK
+        assert c.get("/v1/blocks/2/status").json()["state"] == "discarded"
+        after = c.get("/v1/stats").json()
+        assert after["differential_bytes"] == before["differential_bytes"]
+        total = 0
+        cdir = os.path.join(data_dir, "chunks")
+        for name in os.listdir(cdir):
+            if name.endswith(".bin"):
+                total += os.path.getsize(os.path.join(cdir, name))
+        assert after["differential_bytes"] == total

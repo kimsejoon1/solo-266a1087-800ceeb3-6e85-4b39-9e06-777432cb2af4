@@ -399,3 +399,194 @@ def test_parallel_clients_during_gc_see_linearizable_io(store):
     for i in range(n):
         # last action per block: round 4 rewrite
         assert store.read_block(i) == bytes([(i + 4) & 0xFF]) * BLOCK_SIZE
+
+
+# --------------------------------------------------- disk-error / upgrade
+def _actual_chunk_bytes(store):
+    total = 0
+    for name in _chunk_files(store):
+        total += os.path.getsize(os.path.join(store.chunks_dir, name))
+    return total
+
+
+def test_gc_write_error_retry_without_restart_survives_restart(paths):
+    """A relocation write error, retried in-process, must not lose data.
+
+    The old code appended at the real EOF while recording a size derived from
+    the *stored* size, so an orphan tail made committed references sit past the
+    recorded size; the next startup truncated the file and broke reads.
+    """
+    _, template, data_dir = paths
+    s = DiskStore(data_dir=data_dir, template_path=template, gc_batch_size=4)
+    try:
+        for i in range(8):
+            s.write_block(i, bytes([0x10 + i]) * BLOCK_SIZE)
+        # garbage so GC really relocates
+        s.write_block(0, b"A" * BLOCK_SIZE)
+        s.write_block(1, b"B" * BLOCK_SIZE)
+
+        original = s._append_active
+        calls = {"n": 0}
+
+        def flaky(gen, data, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                # Simulate a disk write that leaves junk behind, then fails.
+                fd = s._fd(gen)
+                os.write(fd.fileno(), b"partial-garbage")
+                raise OSError("simulated disk write error")
+            return original(gen, data, *args, **kwargs)
+
+        s._append_active = flaky
+        run = s.start_gc()
+        failed = s.wait_for_gc(run["run_id"], timeout=30)
+        assert failed["state"] == GC_FAILED
+
+        # The store stays readable/writable/discardable after the failure.
+        # Only a discard here: a block *write* would append past the orphan
+        # tail and incidentally repair the size, hiding the original bug.
+        assert s.read_block(2) == bytes([0x12]) * BLOCK_SIZE
+        s.discard_block(3)
+        assert s.read_block(3) == ZERO_BLOCK
+
+        s._append_active = original
+        retried = s.retry_gc(run["run_id"])
+        done = s.wait_for_gc(retried["run_id"], timeout=30)
+        assert done["state"] == GC_DONE
+
+        # differential_bytes always reflects real file lengths
+        assert s.stats()["differential_bytes"] == _actual_chunk_bytes(s)
+    finally:
+        s._append_active = original
+        s.close()
+
+    # Restart: every block serves its last confirmed content; discarded
+    # blocks read zero.
+    s2 = DiskStore(data_dir=data_dir, template_path=template)
+    try:
+        expected = {
+            0: b"A" * BLOCK_SIZE,
+            1: b"B" * BLOCK_SIZE,
+            2: bytes([0x12]) * BLOCK_SIZE,
+            5: bytes([0x15]) * BLOCK_SIZE,
+            6: bytes([0x16]) * BLOCK_SIZE,
+            7: bytes([0x17]) * BLOCK_SIZE,
+        }
+        for idx, want in expected.items():
+            assert s2.read_block(idx) == want
+        assert s2.read_block(3) == ZERO_BLOCK
+        assert s2.block_status(3) == "discarded"
+        assert s2.stats()["differential_bytes"] == _actual_chunk_bytes(s2)
+    finally:
+        s2.close()
+
+
+def test_store_remains_writable_and_discardable_after_gc_failure(paths):
+    """A failed relocation must not poison subsequent writes/discards."""
+    _, template, data_dir = paths
+    s = DiskStore(data_dir=data_dir, template_path=template, gc_batch_size=4)
+    original = s._append_active
+    try:
+        for i in range(6):
+            s.write_block(i, bytes([0x20 + i]) * BLOCK_SIZE)
+        s.write_block(0, b"A" * BLOCK_SIZE)
+
+        def failing(gen, data, *args, **kwargs):
+            raise OSError("simulated disk write error")
+
+        s._append_active = failing
+        run = s.start_gc()
+        assert s.wait_for_gc(run["run_id"], timeout=30)["state"] == GC_FAILED
+
+        # Fault cleared: the store must still accept writes and discards, and
+        # these become each block's last confirmed operation.
+        s._append_active = original
+        s.write_block(1, b"C" * BLOCK_SIZE)
+        s.write_block(2, b"D" * BLOCK_SIZE)
+        s.discard_block(2)
+        s.discard_block(4)
+        retried = s.retry_gc(run["run_id"])
+        assert s.wait_for_gc(retried["run_id"], timeout=30)["state"] == GC_DONE
+        assert s.stats()["differential_bytes"] == _actual_chunk_bytes(s)
+    finally:
+        s._append_active = original
+        s.close()
+
+    s2 = DiskStore(data_dir=data_dir, template_path=template)
+    try:
+        assert s2.read_block(0) == b"A" * BLOCK_SIZE
+        assert s2.read_block(1) == b"C" * BLOCK_SIZE
+        assert s2.read_block(2) == ZERO_BLOCK
+        assert s2.read_block(3) == bytes([0x23]) * BLOCK_SIZE
+        assert s2.read_block(4) == ZERO_BLOCK
+        assert s2.read_block(5) == bytes([0x25]) * BLOCK_SIZE
+    finally:
+        s2.close()
+
+
+def test_stats_differential_bytes_equals_actual_files_after_gc(store):
+    store.write_block(0, b"a" * BLOCK_SIZE)
+    store.write_block(0, b"b" * BLOCK_SIZE)
+    store.write_block(1, b"c" * BLOCK_SIZE)
+    run = store.start_gc()
+    assert store.wait_for_gc(run["run_id"], timeout=30)["state"] == GC_DONE
+    assert store.stats()["differential_bytes"] == _actual_chunk_bytes(store)
+
+
+def test_upgrade_recovery_keeps_referenced_tail_and_drops_junk_tail(paths):
+    """Old versions could commit refs past the recorded chunk size."""
+    import sqlite3
+
+    _, template, data_dir = paths
+    s = DiskStore(data_dir=data_dir, template_path=template)
+    try:
+        s.write_block(0, b"0" * BLOCK_SIZE)
+        s.write_block(1, b"1" * BLOCK_SIZE)
+        s.write_block(5, b"5" * BLOCK_SIZE)
+        gen = s.active_gen
+        chunk_path = s._chunk_path(gen)
+        s.close()
+
+        # Simulate the old bug: a relocated block's bytes were appended and
+        # its row committed, but chunks.size was left at the pre-append value.
+        # A failed later batch then appended more (unreferenced) tail bytes.
+        payload = b"R" * BLOCK_SIZE
+        with open(chunk_path, "ab") as f:
+            offset = f.tell()
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        junk_len = 777
+        with open(chunk_path, "ab") as f:
+            f.write(b"J" * junk_len)
+            f.flush()
+            os.fsync(f.fileno())
+
+        db = sqlite3.connect(os.path.join(data_dir, "meta.sqlite"))
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            "UPDATE blocks SET state=1, gen=?, offset=?, length=? "
+            "WHERE block_index=?",
+            (gen, offset, BLOCK_SIZE, 5),
+        )
+        # chunks.size intentionally left unchanged (old-buggy metadata)
+        db.execute("COMMIT")
+        db.close()
+
+        repaired = DiskStore(data_dir=data_dir, template_path=template)
+        try:
+            assert repaired.read_block(5) == payload
+            assert repaired.read_block(0) == b"0" * BLOCK_SIZE
+            assert repaired.read_block(1) == b"1" * BLOCK_SIZE
+            # junk tail removed, referenced tail kept
+            assert os.path.getsize(chunk_path) == offset + BLOCK_SIZE
+            assert repaired.stats()["differential_bytes"] == _actual_chunk_bytes(
+                repaired
+            )
+        finally:
+            repaired.close()
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
